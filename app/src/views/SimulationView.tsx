@@ -15,6 +15,7 @@ import { setBookTaskStatus } from '../state/book'
 import { addOwnPosition, f2, isCreating, near100, parentCode, PREF_LABEL, removeOwnPosition, setOwnWeight, reductionShare, round2, simAlloc, usePortfolio, type SimRow } from '../state/portfolio'
 import { ExposureView } from './ExposureView'
 import { Overview, Swatch } from './Overview'
+import { AutoRedistribute } from './AutoRedistribute'
 
 type Mode = 'current' | 'new'
 type View = 'instrument' | 'class' | 'block' | 'exposure'
@@ -40,14 +41,12 @@ export function SimulationView() {
   const changes = rows.filter((r) => r.removed || Math.abs(r.nw - (pub ? (r.pw ?? 0) : r.w)) >= 0.005).length
   const total = cur ? rows.reduce((s, r) => s + r.w, 0) : rows.filter((r) => !r.removed).reduce((s, r) => s + r.nw, 0)
 
-  const redistribute = () => update((s) => {
-    const act = s.sim.rows.filter((r) => !r.removed)
-    const t = act.reduce((x, r) => x + r.nw, 0)
-    if (t <= 0) return
-    act.forEach((r) => { r.nw = Math.round((r.nw * 10000) / t) / 100 })
-    const diff = round2(100 - act.reduce((x, r) => x + r.nw, 0))
-    if (diff) { const big = [...act].sort((a, b) => b.nw - a.nw)[0]; big.nw = round2(big.nw + diff) }
-  })
+  const [redistributing, setRedistributing] = useState(false)
+  // A new portfolio is compared with its reference model portfolio (derived from the components and their weights).
+  const reference = isCreating(state) && !pub && !custom
+  // Reset to reference: every target weight back to its reference weight, removed positions restored, all locks released.
+  const resetAll = () => update((s) => { s.sim.rows.forEach((r) => { r.nw = s.sim.published ? (r.pw ?? 0) : r.w; r.removed = false; r.touched = undefined }) })
+  const anyChange = rows.some((r) => r.removed || r.touched || Math.abs(r.nw - (pub ? (r.pw ?? 0) : r.w)) >= 0.005)
 
   return (
     <Section className="flex min-h-0 flex-1 flex-col pt-3 pb-2.5">
@@ -108,9 +107,12 @@ export function SimulationView() {
         </div>
         </ViewTransition>
         <div className="flex shrink-0 items-center justify-end gap-3 border-t border-line-strong px-2.5 pt-1.5 text-xs">
-          <span className="text-fg-muted">{cur ? 'Total weight' : 'Total new weight'}</span>
+          {!cur && !custom && <Button size="xs" variant="link" className="mr-auto text-xs" disabled={!anyChange} onClick={resetAll}>{reference ? 'Reset to reference' : pub ? 'Reset to published' : 'Reset to current'}</Button>}
+          <span className="text-fg-muted">{cur ? 'Total weight' : reference ? 'Total target weight' : 'Total new weight'}</span>
           <strong className={cn('text-sm font-semibold tabular-nums', !near100(total) && 'text-error')}>{f2(total)}%</strong>
-          {!cur && !custom && <Button size="xs" disabled={near100(total)} onClick={redistribute}>Redistribute to 100%</Button>}
+          {!cur && !near100(total) && <span className="text-error">{total > 100 ? `${f2(total - 100)}% over the 100% maximum` : `${f2(100 - total)}% below full allocation`}</span>}
+          {!cur && !custom && <Button size="xs" disabled={near100(total)} onClick={() => setRedistributing(true)}>Automatic redistribution</Button>}
+          {!cur && !custom && redistributing && <AutoRedistribute open={redistributing} onOpenChange={setRedistributing} />}
         </div>
       </div>
     </Section>
@@ -174,6 +176,7 @@ function InstrumentTable({ mode, showZero }: { mode: Mode; showZero: boolean }) 
   // Preference warnings belong to the creation workflow (a new portfolio or a draft). A published portfolio only ever
   // shows position tasks.
   const creating = isCreating(state)
+  const reference = creating && !pub && !custom
   const excluded = (r: SimRow) => !!r.isin && state.prefs.inst.includes(r.isin)
   // The Keep / Remove decision belongs to the creation workflow; an existing portfolio only flags the instrument.
   const conflict = (r: SimRow) => creating && excluded(r) && !r.kept
@@ -227,9 +230,9 @@ function InstrumentTable({ mode, showZero }: { mode: Mode; showZero: boolean }) 
       <thead>
         <tr>
           <th className={th}>Asset class</th><th className={th}>Instrument / account</th><th className={th}>Building block</th><th className={th}>Currency</th>
-          <th className={cn(th, 'text-right')}>Price</th><th className={cn(th, 'text-right')}>ESG</th><th className={cn(th, 'text-right')}>{cur && !pub ? 'Weight %' : 'Current %'}</th>
+          <th className={cn(th, 'text-right')}>Price</th><th className={cn(th, 'text-right')}>ESG</th><th className={cn(th, 'text-right')}>{reference ? 'Reference %' : cur && !pub ? 'Weight %' : 'Current %'}</th>
           {pub && <th className={cn(th, 'text-right')} title={`Published on ${state.sim.published}`}>Published %</th>}
-          {!cur && <><th className={cn(th, 'text-right')}>New %</th><th className={cn(th, 'text-right')}>Change</th></>}
+          {!cur && <><th className={cn(th, 'text-right')}>{reference ? 'Target %' : 'New %'}</th><th className={cn(th, 'text-right')}>{reference ? 'Deviation (pp)' : 'Change'}</th></>}
           {!cur && <th className={th}>{custom ? 'Automatic update' : <span className="sr-only">Actions</span>}</th>}
         </tr>
       </thead>
@@ -280,7 +283,17 @@ function InstrumentTable({ mode, showZero }: { mode: Mode; showZero: boolean }) 
                     ? <WeightField size="sm" strong value={r.nw} onValueChange={(v) => update((s) => setOwnWeight(s, r.id, v))} aria-label={`Weight of ${r.name} in percent`} className="ml-auto w-fit" />
                     : custom
                     ? <span className={cn('block text-right tabular-nums', edited && 'font-semibold')}>{f2(r.nw)}</span>
-                    : <WeightField size="sm" strong={edited} value={r.nw} onValueChange={(v) => edit(r.id, (x) => { x.nw = v })} aria-label={`New weight of ${r.name} in percent`} className="ml-auto w-fit" />}
+                    : (
+                      <span className="flex items-center justify-end gap-1">
+                        {r.touched && (
+                          <button type="button" title="Set by hand: automatic redistribution leaves it as it is. Click to release." aria-label={`Release ${r.name} for automatic redistribution`}
+                            className="inline-flex cursor-pointer text-fg-muted hover:text-fg" onClick={() => edit(r.id, (x) => { x.touched = undefined })}>
+                            <Lock className="size-3.5" strokeWidth={1.75} />
+                          </button>
+                        )}
+                        <WeightField size="sm" strong={edited || r.touched} value={r.nw} onValueChange={(v) => edit(r.id, (x) => { x.nw = v; x.touched = true })} aria-label={`New weight of ${r.name} in percent`} className="w-fit" />
+                      </span>
+                    )}
                 </td>
               )}
               {!cur && <td className={cn(td, 'text-right tabular-nums')}>{!edited ? <span className="text-fg-subtle">—</span> : (r.nw > base(r) ? '+' : '') + f2(r.nw - base(r))}</td>}
@@ -303,7 +316,7 @@ function InstrumentTable({ mode, showZero }: { mode: Mode; showZero: boolean }) 
                     <Menu
                       trigger={<MenuTrigger render={<Button variant="ghost" size="icon" aria-label={`Actions for ${r.name}`} />}><MoreHorizontal className="size-4" /></MenuTrigger>}
                       items={[
-                        { label: pub ? 'Reset to published weight' : 'Reset to current weight', onClick: () => edit(r.id, (x) => { x.nw = pub ? (x.pw ?? 0) : x.w }) },
+                        { label: reference ? 'Reset to reference weight' : pub ? 'Reset to published weight' : 'Reset to current weight', onClick: () => edit(r.id, (x) => { x.nw = pub ? (x.pw ?? 0) : x.w; x.touched = undefined }) },
                         { label: 'Remove position…', onClick: () => setRemoving({ id: r.id, method: 'proportional' }) },
                       ]}
                     />

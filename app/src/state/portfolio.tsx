@@ -14,6 +14,8 @@ export type SimRow = Position & {
   own?: boolean
   /** Weight in the version last published since the data load (set only once something was published). */
   pw?: number
+  /** The user set this weight by hand: automatic redistribution never changes it until the user releases it. */
+  touched?: boolean
 }
 /** Preferences a customized portfolio can set itself (minimum position size and maximum instruments are always inherited). */
 export type PrefKey = CategoryId | 'rating' | 'esg' | 'inst'
@@ -265,7 +267,7 @@ export function publishSim(s: PortfolioState, id: string, hadCurrent: boolean) {
     const v = r.removed ? 0 : r.nw
     if (hadCurrent) r.pw = v
     else { r.w = v; r.pw = undefined }
-    r.nw = v; r.removed = false; r.auto = undefined; r.target = undefined
+    r.nw = v; r.removed = false; r.auto = undefined; r.target = undefined; r.touched = undefined
   })
   s.sim.published = hadCurrent ? today : undefined
   s.sim.mode = 'current'
