@@ -22,7 +22,7 @@ A React app built on a Tailwind CSS 4 design system with [Base UI](https://base-
 | Preferences | [#preferences](https://serhiihaniuk.github.io/portfolio_form_design/#preferences) | Exclusions: search + suggestion chips, threshold scales for rating and ESG, excluded instruments |
 | Component selection | [#components](https://serhiihaniuk.github.io/portfolio_form_design/#components) | Catalogue cards with live conflict tags and Learn more; portfolio components column with instruments and cash |
 | Component allocation | [#allocation](https://serhiihaniuk.github.io/portfolio_form_design/#allocation) | Weights per component (field + slider), allocation bar, fill remaining / distribute evenly, component details |
-| Simulation | [#simulation](https://serhiihaniuk.github.io/portfolio_form_design/#simulation) | Current vs new overview, positions in four views, conflict resolution, redistribute to 100% |
+| Simulation | [#simulation](https://serhiihaniuk.github.io/portfolio_form_design/#simulation) | Current vs new overview, positions in four views, conflict resolution, automatic redistribution (proportional, equal or cash) with locked manual weights |
 | Design system | [#design](https://serhiihaniuk.github.io/portfolio_form_design/#design) | Tokens (UBS colours → semantic), components on Base UI, motion, patterns — rendered from the real components |
 
 ## Updating the live page

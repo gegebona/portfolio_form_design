@@ -14,6 +14,10 @@ export type SimRow = Position & {
   own?: boolean
   /** Weight in the version last published since the data load (set only once something was published). */
   pw?: number
+  /** The user set this weight by hand: automatic redistribution never changes it until the user releases it. */
+  touched?: boolean
+  /** Removed through its construction task: stays listed at 0.00% (it is still in the reference model portfolio). */
+  taskRemoved?: boolean
 }
 /** Preferences a customized portfolio can set itself (minimum position size and maximum instruments are always inherited). */
 export type PrefKey = CategoryId | 'rating' | 'esg' | 'inst'
@@ -265,7 +269,7 @@ export function publishSim(s: PortfolioState, id: string, hadCurrent: boolean) {
     const v = r.removed ? 0 : r.nw
     if (hadCurrent) r.pw = v
     else { r.w = v; r.pw = undefined }
-    r.nw = v; r.removed = false; r.auto = undefined; r.target = undefined
+    r.nw = v; r.removed = false; r.auto = undefined; r.target = undefined; r.touched = undefined
   })
   s.sim.published = hadCurrent ? today : undefined
   s.sim.mode = 'current'
@@ -481,3 +485,34 @@ export const f2 = (n: number) => (Math.round(n * 100) / 100).toFixed(2)
 export const pct = (n: number) => Math.round(n * 10) / 10 + '%'
 export const round2 = (n: number) => Math.round(n * 100) / 100
 export const near100 = (t: number) => Math.abs(t - 100) < 0.005
+
+/** An instrument that breaches the exclusion preferences (on the excluded instruments list). */
+export const breachesPrefs = (s: PortfolioState, r: SimRow) => !!r.isin && s.prefs.inst.includes(r.isin)
+/** Construction tasks still waiting for Keep or Remove (creation workflow only). They block publication. */
+export const openConstructionTasks = (s: PortfolioState) =>
+  isCreating(s) && !s.custom ? s.sim.rows.filter((r) => !r.removed && !r.kept && !r.taskRemoved && breachesPrefs(s, r)).length : 0
+
+/**
+ * Spreads `amount` (positive: added, negative: taken) over `targets`, proportionally to their weight or equally.
+ * A position that would go below 0% gives what it has and drops out; the rest is spread again over the others.
+ * Changes are rounded to 2 decimals and the residual goes to the largest position, so they sum exactly to `amount`.
+ * Returns null when it cannot be done (no targets, or not enough weight to take).
+ */
+export function spreadWeight(targets: SimRow[], amount: number, method: 'proportional' | 'equal'): Map<string, number> | null {
+  const add = new Map<string, number>()
+  let pool = [...targets]
+  let left = amount
+  for (;;) {
+    if (!pool.length) return Math.abs(left) < 0.005 && add.size ? add : null
+    const base = pool.reduce((t, r) => t + r.nw, 0)
+    if (method === 'proportional' && base <= 0) return null
+    const share = (r: SimRow) => (method === 'proportional' ? (left * r.nw) / base : left / pool.length)
+    const capped = left < 0 ? pool.filter((r) => r.nw + share(r) < 0) : []
+    if (!capped.length) { pool.forEach((r) => add.set(r.id, round2(share(r)))); break }
+    capped.forEach((r) => { add.set(r.id, -r.nw); left += r.nw })
+    pool = pool.filter((r) => !capped.includes(r))
+  }
+  const rest = round2(amount - [...add.values()].reduce((t, v) => t + v, 0))
+  if (rest) { const big = [...pool].sort((a, b) => b.nw - a.nw)[0]; add.set(big.id, round2((add.get(big.id) ?? 0) + rest)) }
+  return add
+}

@@ -12,9 +12,10 @@ import { WeightField } from '../components/ui/weight'
 import { ADDABLE_POSITIONS, ASSET_CLASSES, BOOK_USER, CLASS_COLOR, PARENT_UPDATE, type AssetClass } from '../data/data'
 import { cn } from '../lib/cn'
 import { setBookTaskStatus } from '../state/book'
-import { addOwnPosition, f2, isCreating, near100, parentCode, PREF_LABEL, removeOwnPosition, setOwnWeight, reductionShare, round2, simAlloc, usePortfolio, type SimRow } from '../state/portfolio'
+import { addOwnPosition, f2, isCreating, spreadWeight, near100, parentCode, PREF_LABEL, removeOwnPosition, setOwnWeight, reductionShare, round2, simAlloc, usePortfolio, type SimRow } from '../state/portfolio'
 import { ExposureView } from './ExposureView'
 import { Overview, Swatch } from './Overview'
+import { AutoRedistribute } from './AutoRedistribute'
 
 type Mode = 'current' | 'new'
 type View = 'instrument' | 'class' | 'block' | 'exposure'
@@ -40,14 +41,14 @@ export function SimulationView() {
   const changes = rows.filter((r) => r.removed || Math.abs(r.nw - (pub ? (r.pw ?? 0) : r.w)) >= 0.005).length
   const total = cur ? rows.reduce((s, r) => s + r.w, 0) : rows.filter((r) => !r.removed).reduce((s, r) => s + r.nw, 0)
 
-  const redistribute = () => update((s) => {
-    const act = s.sim.rows.filter((r) => !r.removed)
-    const t = act.reduce((x, r) => x + r.nw, 0)
-    if (t <= 0) return
-    act.forEach((r) => { r.nw = Math.round((r.nw * 10000) / t) / 100 })
-    const diff = round2(100 - act.reduce((x, r) => x + r.nw, 0))
-    if (diff) { const big = [...act].sort((a, b) => b.nw - a.nw)[0]; big.nw = round2(big.nw + diff) }
-  })
+  const [redistributing, setRedistributing] = useState(false)
+  // A new portfolio is compared with its reference model portfolio (derived from the components and their weights).
+  const reference = isCreating(state) && !pub && !custom
+  // Reset to reference: every target weight back to its reference weight, removed positions restored, all locks released.
+  const resetAll = () => update((s) => { s.sim.rows.forEach((r) => { r.nw = r.taskRemoved ? 0 : s.sim.published ? (r.pw ?? 0) : r.w; r.removed = false; r.touched = r.kept || r.taskRemoved ? true : undefined }) })
+  // Automatic redistribution needs at least one untouched position that holds weight.
+  const free = rows.some((r) => !r.removed && !r.taskRemoved && !r.touched && r.nw > 0)
+  const anyChange = rows.some((r) => r.removed || r.touched || Math.abs(r.nw - (pub ? (r.pw ?? 0) : r.w)) >= 0.005)
 
   return (
     <Section className="flex min-h-0 flex-1 flex-col pt-3 pb-2.5">
@@ -108,9 +109,12 @@ export function SimulationView() {
         </div>
         </ViewTransition>
         <div className="flex shrink-0 items-center justify-end gap-3 border-t border-line-strong px-2.5 pt-1.5 text-xs">
-          <span className="text-fg-muted">{cur ? 'Total weight' : 'Total new weight'}</span>
+          {!cur && !custom && <Button size="xs" variant="link" className="mr-auto text-xs" disabled={!anyChange} onClick={resetAll}>{reference ? 'Reset to reference' : pub ? 'Reset to published' : 'Reset to current'}</Button>}
+          <span className="text-fg-muted">{cur ? 'Total weight' : reference ? 'Total target weight' : 'Total new weight'}</span>
           <strong className={cn('text-sm font-semibold tabular-nums', !near100(total) && 'text-error')}>{f2(total)}%</strong>
-          {!cur && !custom && <Button size="xs" disabled={near100(total)} onClick={redistribute}>Redistribute to 100%</Button>}
+          {!cur && !near100(total) && <span className="text-error">{total > 100 ? `${f2(total - 100)}% over the 100% maximum` : `${f2(100 - total)}% below full allocation`}</span>}
+          {!cur && !custom && <Button size="xs" disabled={near100(total) || !free} title={!free && !near100(total) ? 'Every position is locked: release one or edit by hand' : undefined} onClick={() => setRedistributing(true)}>Automatic redistribution</Button>}
+          {!cur && !custom && redistributing && <AutoRedistribute open={redistributing} onOpenChange={setRedistributing} />}
         </div>
       </div>
     </Section>
@@ -144,16 +148,12 @@ const METHODS: { id: Method; label: string; help: string }[] = [
  */
 function redistribution(all: SimRow[], id: string, method: Method, amountIn?: number) {
   const amount = amountIn ?? all.find((r) => r.id === id)?.nw ?? 0
-  const others = all.filter((r) => !r.removed && r.id !== id)
-  const targets = method === 'cash' ? others.filter((r) => r.cls === 'Liquidity').slice(0, 1) : others.filter((r) => r.nw > 0)
+  // Locked (touched) positions never take part, except cash for the cash method. Open construction tasks do take part.
+  const others = all.filter((r) => !r.removed && !r.taskRemoved && r.id !== id)
+  const targets = method === 'cash' ? others.filter((r) => r.cls === 'Liquidity').slice(0, 1) : others.filter((r) => r.nw > 0 && !r.touched)
   if (!targets.length) return { amount, targets, add: null, why: method === 'cash' ? 'the rule that a cash position must exist' : 'the rule that weight only goes to positions already held' }
-  const base = targets.reduce((t, r) => t + r.nw, 0)
-  const add = new Map<string, number>()
-  targets.forEach((r) => add.set(r.id, round2(method === 'proportional' ? (amount * r.nw) / base : amount / targets.length)))
-  // Rounding leftovers go to the largest receiver so the total stays exact.
-  const big = [...targets].sort((a, b) => b.nw - a.nw)[0]
-  add.set(big.id, round2((add.get(big.id) ?? 0) + amount - [...add.values()].reduce((t, v) => t + v, 0)))
-  if (targets.some((r) => r.nw + (add.get(r.id) ?? 0) < -0.004)) return { amount, targets, add: null, why: 'the rule that no weight can go below 0%' }
+  const add = method === 'cash' ? new Map([[targets[0].id, round2(amount)]]) : spreadWeight(targets, amount, method)
+  if (!add || targets.some((r) => r.nw + (add.get(r.id) ?? 0) < -0.004)) return { amount, targets, add: null, why: 'the rule that no weight can go below 0%' }
   return { amount, targets, add, why: '' }
 }
 
@@ -162,6 +162,13 @@ function InstrumentTable({ mode, showZero }: { mode: Mode; showZero: boolean }) 
   // The position being removed, or whose position task is being accepted, and the redistribution method picked for it.
   const [removing, setRemoving] = useState<{ id: string; method: Method; kind?: 'remove' | 'accept' } | null>(null)
   const [onlyWarnings, setOnlyWarnings] = useState(false)
+  const [sort, setSort] = useState<{ key: 'name' | 'ref' | 'target' | 'dev'; dir: 1 | -1 } | null>(null)
+  const sortBy = (key: 'name' | 'ref' | 'target' | 'dev') => setSort(sort?.key === key ? { key, dir: sort.dir === 1 ? -1 : 1 } : { key, dir: key === 'name' ? 1 : -1 })
+  const sortHead = (key: 'name' | 'ref' | 'target' | 'dev', label: string) => (
+    <button type="button" className="cursor-pointer hover:text-fg" onClick={() => sortBy(key)} aria-label={`Sort by ${label}`}>
+      {label}{sort?.key === key ? (sort.dir === 1 ? ' ↑' : ' ↓') : ''}
+    </button>
+  )
   const { state, update } = usePortfolio()
   const cur = mode === 'current'
   // A version published since the data load gets its own column; New is then compared with it.
@@ -174,17 +181,23 @@ function InstrumentTable({ mode, showZero }: { mode: Mode; showZero: boolean }) 
   // Preference warnings belong to the creation workflow (a new portfolio or a draft). A published portfolio only ever
   // shows position tasks.
   const creating = isCreating(state)
+  const reference = creating && !pub && !custom
   const excluded = (r: SimRow) => !!r.isin && state.prefs.inst.includes(r.isin)
   // The Keep / Remove decision belongs to the creation workflow; an existing portfolio only flags the instrument.
-  const conflict = (r: SimRow) => creating && excluded(r) && !r.kept
+  const conflict = (r: SimRow) => creating && excluded(r) && !r.kept && !r.taskRemoved
   const flagOnly = (r: SimRow) => !cur && !creating && excluded(r)
-  const needsDecision = (r: SimRow) => conflict(r) || (task?.rowId === r.id && task.status === 'Open')
   const rows = (cur ? state.sim.rows.filter((r) => showZero || r.w > 0 || (r.pw ?? 0) > 0) : state.sim.rows.filter((r) => !r.removed && (showZero || r.w > 0 || r.nw > 0 || (r.pw ?? 0) > 0)))
     .slice()
-    // Rows that need a decision first (an undecided warning or an open task), then cash (set apart visually), then every
-    // other position by descending weight. The order uses the current weight so rows do not jump while a new weight
-    // is being typed; new positions (no current weight) follow by new weight.
-    .sort((a, b) => (cur ? 0 : Number(needsDecision(b) || flagOnly(b)) - Number(needsDecision(a) || flagOnly(a)) || Number(!!b.own || b.auto === 'added') - Number(!!a.own || a.auto === 'added')) || Number(b.cls === 'Liquidity') - Number(a.cls === 'Liquidity') || b.w - a.w || b.nw - a.nw)
+    // Default: by reference (current) weight, descending, so rows do not move while weights are edited. A click on a
+    // column header sorts by that column instead.
+    .sort((a, b) => {
+      if (sort) {
+        const v = (r: SimRow) => (sort.key === 'name' ? 0 : sort.key === 'ref' ? r.w : sort.key === 'target' ? r.nw : r.nw - base(r))
+        const c = sort.key === 'name' ? a.name.localeCompare(b.name) : v(a) - v(b)
+        return c * sort.dir || b.w - a.w
+      }
+      return (cur ? 0 : Number(!!b.own || b.auto === 'added') - Number(!!a.own || a.auto === 'added')) || b.w - a.w || b.nw - a.nw
+    })
   // Warnings: positions that breach a preference. "To review" still need a keep-or-remove decision; "kept" were kept on purpose.
   const toReview = cur ? 0 : rows.filter((r) => conflict(r)).length
   const keptN = cur ? 0 : rows.filter((r) => excluded(r) && r.kept).length
@@ -192,6 +205,11 @@ function InstrumentTable({ mode, showZero }: { mode: Mode; showZero: boolean }) 
   const summary = creating ? toReview + keptN > 0 : flagged > 0
   const shown = onlyWarnings && !cur && summary ? rows.filter((r) => excluded(r)) : rows
   const edit = (id: string, fn: (r: SimRow) => void) => update((s) => { fn(s.sim.rows.find((r) => r.id === id)!) })
+  const today = () => new Date().toLocaleDateString('en-GB')
+  // Construction task decisions are final; both lock the position (it takes no part in later redistributions).
+  const keep = (x: SimRow) => { x.kept = true; x.keptOn = today(); x.touched = true }
+  const taskRemove = (x: SimRow) => { x.taskRemoved = true; x.touched = true; x.nw = 0 }
+  const keepAll = () => update((s) => { s.sim.rows.forEach((x) => { if (conflict(x)) keep(x) }) })
   /**
    * Position task decision. All three stay selectable and the latest one wins: Accepted applies the official target,
    * Rejected and Deferred keep the current weight. The weight field stays editable (a direct override is authoritative).
@@ -216,7 +234,10 @@ function InstrumentTable({ mode, showZero }: { mode: Mode; showZero: boolean }) 
             : toReview > 0 ? `${toReview} ${toReview === 1 ? 'warning' : 'warnings'} to review` : 'No warnings to review'}
           {creating && keptN > 0 && <span className="text-fg-muted">· {keptN} kept</span>}
         </span>
-        <Button variant="link" className="text-xs" aria-pressed={onlyWarnings} onClick={() => setOnlyWarnings(!onlyWarnings)}>{onlyWarnings ? 'Show all positions' : 'Show only warnings'}</Button>
+        <span className="inline-flex items-center gap-3">
+          {creating && toReview > 0 && <Button size="xs" onClick={keepAll}>Keep all ({toReview})</Button>}
+          <Button variant="link" className="text-xs" aria-pressed={onlyWarnings} onClick={() => setOnlyWarnings(!onlyWarnings)}>{onlyWarnings ? 'Show all positions' : 'Show only warnings'}</Button>
+        </span>
       </div>
     )}
     <table className="w-full table-fixed border-collapse text-xs">
@@ -226,10 +247,10 @@ function InstrumentTable({ mode, showZero }: { mode: Mode; showZero: boolean }) 
         : custom ? [8, 17, 16, 7, 7, 5, 7, 7, 6, 20] : task ? [8, 18, 15, 7, 7, 5, 7, 9, 6, 18] : [9, 17, 18, 8, 8, 6, 8, 9, 6, 11]} />
       <thead>
         <tr>
-          <th className={th}>Asset class</th><th className={th}>Instrument / account</th><th className={th}>Building block</th><th className={th}>Currency</th>
-          <th className={cn(th, 'text-right')}>Price</th><th className={cn(th, 'text-right')}>ESG</th><th className={cn(th, 'text-right')}>{cur && !pub ? 'Weight %' : 'Current %'}</th>
+          <th className={th}>Asset class</th><th className={th}>{sortHead('name', 'Instrument / account')}</th><th className={th}>Building block</th><th className={th}>Currency</th>
+          <th className={cn(th, 'text-right')}>Price</th><th className={cn(th, 'text-right')}>ESG</th><th className={cn(th, 'text-right')}>{sortHead('ref', reference ? 'Reference %' : cur && !pub ? 'Weight %' : 'Current %')}</th>
           {pub && <th className={cn(th, 'text-right')} title={`Published on ${state.sim.published}`}>Published %</th>}
-          {!cur && <><th className={cn(th, 'text-right')}>New %</th><th className={cn(th, 'text-right')}>Change</th></>}
+          {!cur && <><th className={cn(th, 'text-right')}>{sortHead('target', reference ? 'Target %' : 'New %')}</th><th className={cn(th, 'text-right')}>{sortHead('dev', reference ? 'Deviation (pp)' : 'Change')}</th></>}
           {!cur && <th className={th}>{custom ? 'Automatic update' : <span className="sr-only">Actions</span>}</th>}
         </tr>
       </thead>
@@ -258,12 +279,9 @@ function InstrumentTable({ mode, showZero }: { mode: Mode; showZero: boolean }) 
                     description={`${r.name} breaches the instrument exclusion preference: it is on the excluded instruments list.`}
                   >
                     <p className="text-xs text-fg-muted">Kept by {BOOK_USER}{r.keptOn ? ` on ${r.keptOn}` : ''}. Does not block Simulation or publication.</p>
-                    <div className="mt-3 flex gap-1.5">
-                      <Button size="sm" onClick={() => edit(r.id, (x) => { x.kept = false; x.keptOn = undefined })}>Review again</Button>
-                      <Button size="sm" onClick={() => setRemoving({ id: r.id, method: 'proportional' })}>Remove…</Button>
-                    </div>
                   </Popover>
                 )}
+                {r.taskRemoved && <span className="ml-1.5 rounded-sm border border-line px-1 text-[11px] text-fg-muted">Removed</span>}
                 {r.isin && <span className="block text-fg-muted">{r.isin}</span>}
                 {t && <span className="mt-0.75 block text-fg-muted">Official target {f2(t.next)}% from {t.component}</span>}
                 {(c || flag || (cur && excluded(r))) && <ConflictNote>Excluded instrument</ConflictNote>}
@@ -280,7 +298,24 @@ function InstrumentTable({ mode, showZero }: { mode: Mode; showZero: boolean }) 
                     ? <WeightField size="sm" strong value={r.nw} onValueChange={(v) => update((s) => setOwnWeight(s, r.id, v))} aria-label={`Weight of ${r.name} in percent`} className="ml-auto w-fit" />
                     : custom
                     ? <span className={cn('block text-right tabular-nums', edited && 'font-semibold')}>{f2(r.nw)}</span>
-                    : <WeightField size="sm" strong={edited} value={r.nw} onValueChange={(v) => edit(r.id, (x) => { x.nw = v })} aria-label={`New weight of ${r.name} in percent`} className="ml-auto w-fit" />}
+                    : (
+                      <span className="flex items-center justify-end gap-1">
+                        {r.touched && (r.kept || r.taskRemoved) && <span className="inline-flex text-fg-muted" title="Construction task decided: locked"><Lock className="size-3.5" strokeWidth={1.75} /></span>}
+                        {r.touched && !r.kept && !r.taskRemoved && (
+                          <button type="button" title="Set by hand: automatic redistribution leaves it as it is. Click to release." aria-label={`Release ${r.name} for automatic redistribution`}
+                            className="inline-flex cursor-pointer text-fg-muted hover:text-fg" onClick={() => edit(r.id, (x) => { x.touched = undefined })}>
+                            <Lock className="size-3.5" strokeWidth={1.75} />
+                          </button>
+                        )}
+                        {r.taskRemoved
+                          ? <span className="tabular-nums">{f2(0)}</span>
+                          : <WeightField size="sm" strong={edited || r.touched} value={r.nw} onValueChange={(v) => {
+                              // Typing a weight on a line with an open construction task decides it: above 0 keeps, 0 removes (manual).
+                              const isTask = conflict(r)
+                              edit(r.id, (x) => { x.nw = v; x.touched = true; if (isTask) { if (v > 0) keep(x); else taskRemove(x) } })
+                            }} aria-label={`New weight of ${r.name} in percent`} className="w-fit" />}
+                      </span>
+                    )}
                 </td>
               )}
               {!cur && <td className={cn(td, 'text-right tabular-nums')}>{!edited ? <span className="text-fg-subtle">—</span> : (r.nw > base(r) ? '+' : '') + f2(r.nw - base(r))}</td>}
@@ -296,14 +331,14 @@ function InstrumentTable({ mode, showZero }: { mode: Mode; showZero: boolean }) 
                     </span>
                   ) : c ? (
                     <span className="inline-flex gap-1">
-                      <Button size="xs" onClick={() => edit(r.id, (x) => { x.kept = true; x.keptOn = new Date().toLocaleDateString('en-GB') })}>Keep</Button>
+                      <Button size="xs" onClick={() => edit(r.id, keep)}>Keep</Button>
                       <Button size="xs" onClick={() => setRemoving({ id: r.id, method: 'proportional' })}>Remove…</Button>
                     </span>
-                  ) : (
+                  ) : r.taskRemoved ? null : (
                     <Menu
                       trigger={<MenuTrigger render={<Button variant="ghost" size="icon" aria-label={`Actions for ${r.name}`} />}><MoreHorizontal className="size-4" /></MenuTrigger>}
                       items={[
-                        { label: pub ? 'Reset to published weight' : 'Reset to current weight', onClick: () => edit(r.id, (x) => { x.nw = pub ? (x.pw ?? 0) : x.w }) },
+                        { label: reference ? 'Reset to reference weight' : pub ? 'Reset to published weight' : 'Reset to current weight', onClick: () => edit(r.id, (x) => { x.nw = pub ? (x.pw ?? 0) : x.w; x.touched = x.kept ? true : undefined }) },
                         { label: 'Remove position…', onClick: () => setRemoving({ id: r.id, method: 'proportional' }) },
                       ]}
                     />
@@ -352,14 +387,15 @@ function InstrumentTable({ mode, showZero }: { mode: Mode; showZero: boolean }) 
                         <Button size="sm" onClick={() => setRemoving(null)}>Cancel</Button>
                         {accepting
                           ? <Button size="sm" onClick={() => { decide('Accepted'); setRemoving(null) }}>Accept without redistributing</Button>
-                          : <Button size="sm" onClick={() => { edit(r.id, (x) => { x.removed = true; x.nw = 0 }); setRemoving(null) }}>Remove without redistributing</Button>}
+                          : <Button size="sm" onClick={() => { const isTask = conflict(r); edit(r.id, (x) => { if (isTask) taskRemove(x); else { x.removed = true; x.nw = 0 } }); setRemoving(null) }}>{conflict(r) ? 'Manual: remove, leave the underweight' : 'Remove without redistributing'}</Button>}
                         <Button size="sm" variant="primary" disabled={!plan.add} onClick={() => {
                           const add = plan.add
                           if (!add) return
                           if (accepting) decide('Accepted')
+                          const isTask = conflict(r)
                           update((s) => {
                             s.sim.rows.forEach((x) => {
-                              if (x.id === r.id) { if (!accepting) { x.removed = true; x.nw = 0 } } else if (add.has(x.id)) x.nw = round2(x.nw + (add.get(x.id) ?? 0))
+                              if (x.id === r.id) { if (!accepting) { if (isTask) taskRemove(x); else { x.removed = true; x.nw = 0 } } } else if (add.has(x.id)) x.nw = round2(x.nw + (add.get(x.id) ?? 0))
                             })
                           })
                           setRemoving(null)
