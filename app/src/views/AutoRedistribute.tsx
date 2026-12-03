@@ -4,7 +4,7 @@ import { Modal } from '../components/ui/dialog'
 import { Radio, RadioGroup } from '../components/ui/selection'
 import { WeightField } from '../components/ui/weight'
 import { cn } from '../lib/cn'
-import { f2, round2, usePortfolio, type SimRow } from '../state/portfolio'
+import { f2, round2, spreadWeight, usePortfolio, type SimRow } from '../state/portfolio'
 
 /**
  * Automatic redistribution (requirements REQ-13 to REQ-20). The positions the user set by hand (touched) never move;
@@ -16,27 +16,10 @@ import { f2, round2, usePortfolio, type SimRow } from '../state/portfolio'
 type Method = 'proportional' | 'equal' | 'cash'
 type Spread = 'proportional' | 'equal'
 
-const active = (rows: SimRow[]) => rows.filter((r) => !r.removed)
+const active = (rows: SimRow[]) => rows.filter((r) => !r.removed && !r.taskRemoved)
 /** Untouched positions that can take part: weight only goes to (or comes from) positions already held. */
 const pool = (rows: SimRow[]) => active(rows).filter((r) => !r.touched && r.nw > 0)
 const cashRow = (rows: SimRow[]) => active(rows).find((r) => r.cls === 'Liquidity')
-
-/**
- * Change per position for spreading `amount` (positive: added, negative: taken) over `targets`, 2 decimals summing
- * exactly to `amount` (the rounding residual goes to the largest position). Null when it is not possible.
- */
-function spread(targets: SimRow[], amount: number, method: Spread): Map<string, number> | null {
-  if (!targets.length) return null
-  const base = targets.reduce((t, r) => t + r.nw, 0)
-  if (method === 'proportional' && base <= 0) return null
-  const add = new Map<string, number>()
-  targets.forEach((r) => add.set(r.id, round2(method === 'proportional' ? (amount * r.nw) / base : amount / targets.length)))
-  const big = [...targets].sort((a, b) => b.nw - a.nw)[0]
-  add.set(big.id, round2((add.get(big.id) ?? 0) + amount - [...add.values()].reduce((t, v) => t + v, 0)))
-  // No weight can go below 0%.
-  if (targets.some((r) => r.nw + (add.get(r.id) ?? 0) < -0.004)) return null
-  return add
-}
 
 export function AutoRedistribute({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const { state, update } = usePortfolio()
@@ -56,11 +39,11 @@ export function AutoRedistribute({ open, onOpenChange }: { open: boolean; onOpen
   // The plan for the chosen option: the change per position, or a reason it cannot be done.
   const plan = (m: Method): { add: Map<string, number> | null; why: string; left?: number } => {
     if (m !== 'cash') {
-      const add = spread(untouched, gap, m)
-      return { add, why: !untouched.length ? 'No untouched positions to adjust.' : add ? '' : 'A position would go below 0%.' }
+      const add = spreadWeight(untouched, gap, m)
+      return { add, why: !untouched.length ? 'No untouched positions to adjust.' : add ? '' : 'Not enough weight in the untouched positions.' }
     }
+    // Increase / reduce cash are offered even when the user set the cash weight by hand.
     if (!cash) return { add: null, why: 'There is no cash position.' }
-    if (!cashFree) return { add: null, why: 'The cash weight was set by hand.' }
     if (!over) return { add: new Map([[cash.id, gap]]), why: '' }
     // Overweight through cash: the user enters the new cash weight (above 0%, below the current weight).
     if (cash.nw <= 0) return { add: null, why: 'The cash position is at 0%.' }
@@ -71,8 +54,8 @@ export function AutoRedistribute({ open, onOpenChange }: { open: boolean; onOpen
     const add = new Map([[cash.id, -cut]])
     if (left <= 0.004) return { add, why: '', left }
     const others = untouched.filter((r) => r.id !== cash.id)
-    const more = spread(others, -left, rest)
-    if (!more) return { add: null, why: !others.length ? 'No other untouched positions to reduce.' : 'A position would go below 0%.', left }
+    const more = spreadWeight(others, -left, rest)
+    if (!more) return { add: null, why: !others.length ? 'No other untouched positions to reduce.' : 'Not enough weight in the other untouched positions.', left }
     more.forEach((v, k) => add.set(k, v))
     return { add, why: '', left }
   }
@@ -82,11 +65,11 @@ export function AutoRedistribute({ open, onOpenChange }: { open: boolean; onOpen
 
   const effect = (m: Method) => {
     const p = plan(m)
-    if (m === 'cash' && cash && cashFree && over) return `${cash.name} ${f2(cash.nw)}% → you choose`
+    if (m === 'cash' && cash && over) return `${cash.name} ${f2(cash.nw)}% → you choose`
     if (!p.add) return 'Not possible'
     if (m === 'cash' && cash) return `${cash.name} ${f2(cash.nw)} → ${f2(cash.nw + (p.add.get(cash.id) ?? 0))}`
     const sg = (v: number) => (v >= 0 ? '+' : '−') + f2(Math.abs(v))
-    if (m === 'equal') return `${sg(gap / untouched.length)} each · ${untouched.length} positions`
+    if (m === 'equal' && [...p.add.values()].every((v) => Math.abs(v - gap / untouched.length) < 0.02)) return `${sg(gap / untouched.length)} each · ${untouched.length} positions`
     const extreme = [...p.add.values()].sort((a, b) => Math.abs(b) - Math.abs(a))[0]
     return `largest ${sg(extreme)} · ${untouched.length} positions`
   }
@@ -94,7 +77,7 @@ export function AutoRedistribute({ open, onOpenChange }: { open: boolean; onOpen
   const options: { id: Method; label: string; help: string }[] = over
     ? [
         { id: 'proportional', label: 'Reduce proportionally', help: 'Each untouched position gives up weight in proportion to its weight.' },
-        { id: 'equal', label: 'Reduce equally', help: 'Each untouched position gives up the same amount.' },
+        { id: 'equal', label: 'Reduce equally', help: 'Each untouched position gives up the same amount. A position never goes below 0%: it stops at 0% and the rest is spread over the others.' },
         { id: 'cash', label: 'Reduce cash', help: 'Set a lower cash weight. Any overweight left is then reduced over the other untouched positions.' },
       ]
     : [
@@ -143,7 +126,7 @@ export function AutoRedistribute({ open, onOpenChange }: { open: boolean; onOpen
         ))}
       </RadioGroup>
 
-      {method === 'cash' && over && cash && cashFree && cash.nw > 0 && (
+      {method === 'cash' && over && cash && cash.nw > 0 && (
         <div className="mt-4 border-l-2 border-l-selected pl-4">
           <div className="text-sm font-semibold">Step 1 · New cash weight</div>
           <div className="mt-1.5 flex items-center gap-3 text-xs">
@@ -170,7 +153,7 @@ export function AutoRedistribute({ open, onOpenChange }: { open: boolean; onOpen
         </div>
       )}
 
-      {!current.add && current.why && (method !== 'cash' || !over || newCash !== null || !cashFree) && (
+      {!current.add && current.why && (method !== 'cash' || !over || newCash !== null) && (
         <p role="alert" className="mt-3 text-xs text-error">{current.why}</p>
       )}
     </Modal>

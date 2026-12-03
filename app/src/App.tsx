@@ -7,7 +7,7 @@ import { Tab, Tabs, TabsList } from './components/ui/tabs'
 import { cn } from './lib/cn'
 import { BOOK_USER, type BookEntry } from './data/data'
 import { getBook, nextBookId, setBook } from './state/book'
-import { benchmarkById, missingData, near100, openEntry, portfolioAlloc, PortfolioProvider, usePortfolio, publishSim } from './state/portfolio'
+import { benchmarkById, missingData, near100, openConstructionTasks, openEntry, portfolioAlloc, PortfolioProvider, usePortfolio, publishSim } from './state/portfolio'
 import { BookView } from './views/BookView'
 import { ParentLink } from './views/ParentLink'
 import { DataView } from './views/DataView'
@@ -168,6 +168,7 @@ function Flow({ step: asked, onStep, onBook }: { step: FlowStep; onStep: (r: Flo
   const publishBlock = custom && !custom.hasNew ? 'There is no new version to publish. Current stays active.'
     : viewingCurrent ? (state.sim.published ? 'Current is the last data load (read-only). Switch to New to make changes.' : 'Current is the published version (read-only). Switch to New to make changes.')
     : openTask ? 'To publish, accept, reject or defer the open position task.'
+    : openConstructionTasks(state) > 0 ? 'To publish, keep or remove every instrument that breaches a preference.'
     : !simTotalOk ? 'To publish, the total weight must be exactly 100.00%.'
     : undefined
   /**
